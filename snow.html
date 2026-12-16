@@ -8,7 +8,6 @@
       body {
         margin: 0;
         overflow: hidden;
-        /* background: transparent; */
         background: black;
       }
 
@@ -20,36 +19,30 @@
 
   <body>
     <script type="module">
-      const getUrlParam = (key, defaultValue) =>
-        new URLSearchParams(window.location.search).get(key) ?? defaultValue;
       const ALPHA_FACTOR = 81; // 3**4
       const PI2 = Math.PI * 2;
       const TICKS_PER_MS = 60 / 1000;
       const PAUSE_THRESHOLD_MS = 1000;
-      const X_N_SCREEN = 2;
+      const X_N_SCREEN = 1.5;
       const MIN_ALPHA_THRESHOLD = 0.01;
       const MAX_RADIUS = (ALPHA_FACTOR / MIN_ALPHA_THRESHOLD) ** 0.25;
-      // const wind_decay = maxWind ** (1 / fps);
       const WIND_DECAY = 0.9995;
 
-      // для настройки через URL: `/snow.html?count=200&maxWind=10`
-      const COUNT = Number(getUrlParam("count", 200)) * X_N_SCREEN;
-      const MAX_WIND = Number(getUrlParam("maxWind", 10));
+      const params = new URLSearchParams(window.location.search);
+      const numberParam = (key) => {
+        const raw = params.get(key)?.trim();
+        return raw ? Number(raw) : NaN;
+      };
+      const count = numberParam("count");
+      const maxWind = numberParam("maxWind");
+      const visibleCount =
+        Number.isInteger(count) && count >= 0 && count <= 10_000 ? count : 200;
+      const COUNT = Math.round(visibleCount * X_N_SCREEN);
+      const MAX_WIND = Number.isFinite(maxWind) && maxWind >= 0 ? maxWind : 10;
 
+      const spawnLeft = (width) => (width * (1 - X_N_SCREEN)) / 2;
       const randomSpawnX = (width) =>
-        Math.random() * width * X_N_SCREEN - (width * (X_N_SCREEN - 1)) / 2;
-
-      class CanvasService {
-        canvas = document.createElement("canvas");
-        ctx = this.canvas.getContext("2d");
-        constructor() {
-          this.updateCanvasSize();
-        }
-        updateCanvasSize = () => {
-          this.canvas.width = window.innerWidth;
-          this.canvas.height = window.innerHeight;
-        };
-      }
+        Math.random() * width * X_N_SCREEN + spawnLeft(width);
 
       class WindService {
         globalWind = Math.max(-MAX_WIND, Math.min(MAX_WIND, Math.random() - 0.5));
@@ -94,73 +87,89 @@
         }
 
         update(dt, windDisplacement) {
-          this.y += (this.radius + 1) * dt;
+          this.y += (this.radius + 1 + this.wind_z * dt / 2) * dt;
           this.x += this.wind * dt + windDisplacement;
           this.radius += this.wind_z * dt;
         }
       }
 
       document.addEventListener("DOMContentLoaded", () => {
-        const { canvas, ctx, updateCanvasSize } = new CanvasService();
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
         const wind = new WindService();
         const snowflakes = Array.from(
           { length: COUNT },
           () => new Snowflake(canvas)
         );
 
-        const startSnowfall = () => {
-          let lastTime;
+        let lastTime;
 
-          const animateSnowfall = (timestamp) => {
-            if (
-              lastTime === undefined ||
-              timestamp - lastTime > PAUSE_THRESHOLD_MS
-            ) {
-              lastTime = timestamp;
-            }
-            const startTick = lastTime * TICKS_PER_MS;
-            const endTick = timestamp * TICKS_PER_MS;
-            const dt = endTick - startTick;
+        const animateSnowfall = (timestamp) => {
+          if (
+            lastTime === undefined ||
+            timestamp - lastTime > PAUSE_THRESHOLD_MS
+          ) {
             lastTime = timestamp;
+          }
+          const startTick = lastTime * TICKS_PER_MS;
+          const endTick = timestamp * TICKS_PER_MS;
+          const dt = endTick - startTick;
+          lastTime = timestamp;
 
-            const canvasWidth = canvas.width;
-            const canvasHeight = canvas.height;
+          const canvasWidth = canvas.width;
+          const canvasHeight = canvas.height;
+          const span = canvasWidth * X_N_SCREEN;
+          const minX = spawnLeft(canvasWidth);
+          const maxX = minX + span;
 
-            ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-            ctx.fillStyle = "#fff";
+          ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+          ctx.fillStyle = "#fff";
 
-            const windDisplacement = wind.getDisplacement(startTick, endTick);
+          const windDisplacement = wind.getDisplacement(startTick, endTick);
 
-            for (const snowflake of snowflakes) {
-              snowflake.update(dt, windDisplacement);
-              const { x, y, radius } = snowflake;
-
-              if (y > canvasHeight || radius < 0 || radius >= MAX_RADIUS) {
-                snowflake.reset(canvasWidth);
-              } else if (
-                x + radius >= -1 &&
-                x - radius <= canvasWidth + 1 &&
-                y + radius >= -1
-              ) {
-                const r2 = radius * radius;
-                ctx.globalAlpha = Math.min(1, ALPHA_FACTOR / (r2 * r2));
-                ctx.beginPath();
-                ctx.arc(x, y, radius, 0, PI2);
-                ctx.fill();
-              }
+          for (const snowflake of snowflakes) {
+            snowflake.update(dt, windDisplacement);
+            if ((snowflake.x < minX || snowflake.x >= maxX) && span > 0) {
+              snowflake.x -= Math.floor((snowflake.x - minX) / span) * span;
             }
+            const { x, y, radius } = snowflake;
 
-            requestAnimationFrame(animateSnowfall);
-          };
+            if (y - radius > canvasHeight || radius < 0 || radius >= MAX_RADIUS) {
+              snowflake.reset(canvasWidth);
+            } else if (
+              x + radius >= -1 &&
+              x - radius <= canvasWidth + 1 &&
+              y + radius >= -1
+            ) {
+              const r2 = radius * radius;
+              ctx.globalAlpha = Math.min(1, ALPHA_FACTOR / (r2 * r2));
+              ctx.beginPath();
+              ctx.arc(x, y, radius, 0, PI2);
+              ctx.fill();
+            }
+          }
 
           requestAnimationFrame(animateSnowfall);
-
-          window.addEventListener("resize", updateCanvasSize);
-
-          document.body.append(canvas);
         };
 
-        startSnowfall();
+        requestAnimationFrame(animateSnowfall);
+
+        window.addEventListener("resize", () => {
+          if (!window.innerWidth || !window.innerHeight) return;
+          const { width, height } = canvas;
+          canvas.width = window.innerWidth;
+          canvas.height = window.innerHeight;
+          const scaleX = width ? canvas.width / width : 0;
+          const scaleY = height ? canvas.height / height : 0;
+          for (const flake of snowflakes) {
+            flake.x = width ? flake.x * scaleX : randomSpawnX(canvas.width);
+            flake.y = height ? flake.y * scaleY : Math.random() * canvas.height;
+          }
+        });
+
+        document.body.append(canvas);
       });
     </script>
   </body>

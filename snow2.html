@@ -22,7 +22,6 @@
     <script type="module">
       const ALPHA_FACTOR = 81; // 3**4
       const PI2 = Math.PI * 2;
-      const TICKS_PER_MS = 60 / 1000;
       const PAUSE_THRESHOLD_MS = 1000;
       const X_N_SCREEN = 1.5;
       const MIN_ALPHA_THRESHOLD = 0.01;
@@ -42,6 +41,8 @@
       const count = numberParam("count");
       const visibleCount =
         Number.isInteger(count) && count >= 0 && count <= 10_000 ? count : 200;
+      const SPEED = setting("speed", 0, 4, 1);
+      const TICKS_PER_MS = 60 / 1000 * SPEED;
       const MAX_WIND = setting("maxWind", 0, Number.MAX_VALUE, 10);
       const PERSPECTIVE = numberParam("perspective") !== 0;
       const SIZE = setting("size", Number.MIN_VALUE, 4, 1);
@@ -66,7 +67,7 @@
       const FOCAL_LENGTH = 1 / (VIEW_HEIGHT / 0.02025 + 1 / FOCUS_DISTANCE);
       const APERTURE_RADIUS = FOCAL_LENGTH / (2 * setting("fStop", 1.4, 22, 2.7));
       const shutter = setting("shutter", 0, 4000, 160);
-      const EXPOSURE = shutter === 0 ? 0 : 1 / (shutter >= 30 ? shutter : 160);
+      const EXPOSURE = shutter === 0 ? 0 : SPEED / (shutter >= 30 ? shutter : 160);
       const Y_N_SCREEN = 1.06;
       const COUNT = Math.round(visibleCount * X_N_SCREEN * (PERSPECTIVE ? Y_N_SCREEN : 1));
 

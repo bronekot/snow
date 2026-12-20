@@ -264,6 +264,8 @@ test("focus distance, aperture and shutter have separate optical effects", () =>
   assert.equal(changed[4], normal[4] * 2);
   assert.equal(changed[5], normal[5] * 2);
   assert.equal(optics("shutter=0")[5], 0);
+  assert.equal(optics("speed=0.5")[5], normal[5] / 2);
+  assert.equal(optics("speed=0")[5], 0);
   assert.ok(optics("fov=90")[2] < normal[2]);
 });
 
@@ -271,7 +273,7 @@ test("invalid Snow 2 settings fall back to defaults without changing the seeded 
   const clean = volume("seed=0");
   const invalid = volume("seed=0&minDiameter=8&maxDiameter=2&windX=NaN&windY=2&windZ=-2" +
     "&maxWindZ=-5&fov=0&focusDistance=Infinity&shutter=4&fStop=0&size=0" +
-    "&turbulence=3&gusts=-1&compactness=2");
+    "&turbulence=3&gusts=-1&compactness=2&speed=-1");
   const frames = scene => project(scene, 90).map(p => p.slice(0, 8));
   const expected = frames(clean);
   assert.ok(expected.length);
@@ -429,6 +431,21 @@ test("specified wind axes and local turbulence act independently", () => {
     assert.equal(Math.abs(calm.wind.z), 0);
   }
   assert.notEqual(a.vy, b.vy);
+});
+
+test("Snow 2 speed scales the whole animation in both motion modes", () => {
+  for (const perspective of [0, 1]) {
+    const query = `?mode=canvas&count=12&seed=1376&perspective=${perspective}`;
+    const normal = snowfall(snow2, () => 0.55, query);
+    const slow = snowfall(snow2, () => 0.55, query + "&speed=0.5");
+    const paused = snowfall(snow2, () => 0.55, query + "&speed=0");
+    const first = paused(0);
+    assert.ok(first.length);
+    for (const t of [0, 125, 500, 1000, 1500]) {
+      assert.deepEqual(slow(t), normal(t / 2));
+      assert.deepEqual(paused(t), first);
+    }
+  }
 });
 
 test("Snow 2 follows the same trajectory at 30, 60 and 144 FPS and resumes after pauses", () => {

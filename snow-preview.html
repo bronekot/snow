@@ -1,0 +1,9 @@
+<!DOCTYPE html>
+<meta charset="UTF-8" />
+<title>Snowfall – perspective preview</title>
+<script>
+  const params = new URLSearchParams(location.search);
+  params.set("perspective", "1");
+  if (!params.has("mode")) params.set("mode", "webgl");
+  location.replace(`snow2.html?${params}`);
+</script>

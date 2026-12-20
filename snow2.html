@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Snow 2 – 3D Snowfall</title>
+    <style>
+      body {
+        margin: 0;
+        overflow: hidden;
+        background: black;
+      }
+
+      canvas {
+        display: block;
+      }
+    </style>
+  </head>
+
+  <body>
+    <script type="module">
+      const ALPHA_FACTOR = 81; // 3**4
+      const PI2 = Math.PI * 2;
+      const TICKS_PER_MS = 60 / 1000;
+      const PAUSE_THRESHOLD_MS = 1000;
+      const X_N_SCREEN = 1.5;
+      const MIN_ALPHA_THRESHOLD = 0.01;
+      const MAX_RADIUS = (ALPHA_FACTOR / MIN_ALPHA_THRESHOLD) ** 0.25;
+      const WIND_DECAY = 0.9995;
+
+      const params = new URLSearchParams(window.location.search);
+      const numberParam = (key) => {
+        const raw = params.get(key)?.trim();
+        return raw ? Number(raw) : NaN;
+      };
+      function setting(key, min, max, fallback = null) {
+        const value = numberParam(key);
+        return value >= min && value <= max ? value : fallback;
+      }
+
+      const count = numberParam("count");
+      const visibleCount =
+        Number.isInteger(count) && count >= 0 && count <= 10_000 ? count : 200;
+      const MAX_WIND = setting("maxWind", 0, Number.MAX_VALUE, 10);
+      const PERSPECTIVE = numberParam("perspective") !== 0;
+      const SIZE = setting("size", Number.MIN_VALUE, 4, 1);
+      const seed = setting("seed", 0, 0xffffffff);
+      const windX = setting("windX", -1, 1);
+      const windY = setting("windY", -1, 1);
+      const windZ = setting("windZ", -1, 1);
+      const LATERAL_SPEED = Math.min(50, MAX_WIND) / 10;
+      // Keep the original ±0.105 m/s for links with an explicit windZ.
+      const DEPTH_SPEED = setting("maxWindZ", 0, 50, windZ === null ? 10 : 1.05) / 10;
+      const gusts = setting("gusts", 0, 2);
+      const TURBULENCE = setting("turbulence", 0, 2, 1);
+      const COMPACTNESS = setting("compactness", 0, 1);
+      const minDiameter = setting("minDiameter", 1, 12, 1.6);
+      const maxDiameter = setting("maxDiameter", 1, 12, 9.6);
+      const MIN_MM = minDiameter <= maxDiameter ? minDiameter : 1.6;
+      const MAX_MM = minDiameter <= maxDiameter ? maxDiameter : 9.6;
+
+      // Full-frame 16:9 crop. Aperture and exposure use the same units as the particles.
+      const VIEW_HEIGHT = 2 * Math.tan(setting("fov", 20, 90, 45) * Math.PI / 360);
+      const FOCUS_DISTANCE = setting("focusDistance", 0.5, 6, 2.4);
+      const FOCAL_LENGTH = 1 / (VIEW_HEIGHT / 0.02025 + 1 / FOCUS_DISTANCE);
+      const APERTURE_RADIUS = FOCAL_LENGTH / (2 * setting("fStop", 1.4, 22, 2.7));
+      const shutter = setting("shutter", 0, 4000, 160);
+      const EXPOSURE = shutter === 0 ? 0 : 1 / (shutter >= 30 ? shutter : 160);
+      const Y_N_SCREEN = 1.06;
+      const COUNT = Math.round(visibleCount * X_N_SCREEN * (PERSPECTIVE ? Y_N_SCREEN : 1));
+
+      const spawnLeft = (width) => (width * (1 - X_N_SCREEN)) / 2;
+      const randomSpawnX = (width) =>
+        Math.random() * width * X_N_SCREEN + spawnLeft(width);
+
+      class WindService {
+        globalWind = Math.max(-MAX_WIND, Math.min(MAX_WIND, Math.random() - 0.5));
+
+        updateGlobalWind() {
+          this.globalWind =
+            Math.max(
+              -MAX_WIND,
+              Math.min(MAX_WIND, this.globalWind + (Math.random() * 0.2 - 0.1))
+            ) * WIND_DECAY;
+        }
+
+        getDisplacement(startTick, endTick) {
+          let displacement = 0;
+          for (let tick = Math.floor(startTick) + 1; tick <= endTick; tick++) {
+            displacement += this.globalWind * (tick - startTick);
+            this.updateGlobalWind();
+            startTick = tick;
+          }
+          return displacement + this.globalWind * (endTick - startTick);
+        }
+      }
+
+      class Snowflake {
+        x;
+        y;
+        radius = Math.random() * 3 + 1;
+        wind = Math.random() * 1 - 0.5;
+        wind_z = Math.random() * 0.02 - 0.01;
+
+        constructor(canvas) {
+          this.x = randomSpawnX(canvas.width);
+          this.y = Math.random() * canvas.height;
+        }
+
+        reset(canvasWidth) {
+          this.radius = Math.random() * 3 + 1;
+          this.wind = Math.random() * 1 - 0.5;
+          this.wind_z = Math.random() * 0.01 - 0.005;
+          this.x = randomSpawnX(canvasWidth);
+          this.y = -10;
+        }
+
+        update(dt, windDisplacement) {
+          this.y += (this.radius + 1 + this.wind_z * dt / 2) * dt;
+          this.x += this.wind * dt + windDisplacement;
+          this.radius += this.wind_z * dt;
+        }
+      }
+
+      // Metres, seconds and kilograms. Positive Y points down, positive Z away from the camera.
+      const STEP = 1 / 60;
+      const NEAR = 0.5;
+      const FAR = 4.2;
+      const GRAVITY = 9.81;
+      const AIR_DENSITY = 1.29;
+      const VISCOSITY = 1.72e-5;
+
+      function randomStream(state) {
+        return () => {
+          state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+          return state / 4294967296;
+        };
+      }
+
+      // Interpolate independent targets so gusts need not coincide with a change of heading.
+      class WindVariation {
+        constructor(random, seconds) {
+          this.random = random;
+          this.seconds = seconds;
+          this.value = 2 * random() - 1;
+          this.progress = 1;
+        }
+
+        step(timeScale = 1) {
+          if (this.progress >= 1) {
+            this.from = this.value;
+            this.delta = 2 * this.random() - 1 - this.from;
+            this.rate = STEP / (this.seconds * (0.6 + 0.8 * this.random()));
+            this.progress = 0;
+          }
+          this.progress = Math.min(1, this.progress + this.rate * timeScale);
+          const u = this.progress;
+          this.value = this.from + this.delta * u * u * (3 - 2 * u);
+          return this.value;
+        }
+      }
+
+      class WindField {
+        offsetX = 0;
+        offsetY = 0;
+        offsetZ = 0;
+
+        constructor(random) {
+          this.heading = random() * PI2;
+          this.turn = new WindVariation(random, 105);
+          this.background = new WindVariation(random, 180);
+          this.breeze = new WindVariation(random, 55);
+          this.gust = new WindVariation(random, 4);
+          this.crosswind = new WindVariation(random, 6);
+          this.updraft = new WindVariation(random, 15);
+          this.step();
+        }
+
+        step() {
+          const meanSpeed = 0.36 + 0.28 * this.background.step();
+          const turn = this.turn.step();
+          const breeze = this.breeze.step();
+          // Only the strongest fluctuations should produce brief, forceful gusts.
+          const burst = breeze ** 6;
+          // The same sideways acceleration turns a light breeze faster than a strong one.
+          this.heading += (0.0025 + 0.027 * burst) * turn * STEP / meanSpeed;
+          const cos = Math.cos(this.heading);
+          const sin = Math.sin(this.heading);
+
+          const gustRate = 1 + 6 * burst;
+          const gustSpeed = 0.045 + 0.45 * burst ** 2;
+          const gust = this.gust.step(gustRate);
+          const speed = meanSpeed * (1 + 0.45 * breeze) + gustSpeed * gust;
+          const cross = gustSpeed * this.crosswind.step(gustRate);
+          const intensity = gusts ?? 1;
+          const x = intensity * (speed * cos - cross * sin);
+          const z = intensity * (speed * sin + cross * cos);
+          const y = intensity * (0.8 * meanSpeed + 0.8 * burst) * this.updraft.step(gustRate);
+
+          // Explicit axes share one factor so gusts cannot reverse a prescribed direction.
+          const strength = 1 - (gusts ?? 0) * (0.2 - 0.13 * breeze - 0.07 * gust);
+          this.x = LATERAL_SPEED * (windX === null ? Math.max(-1, Math.min(1, x)) : windX * strength);
+          this.y = -0.2 * (windY === null ? y : windY * strength);
+          this.z = -DEPTH_SPEED * (windZ === null ? Math.max(-1, Math.min(1, z)) : windZ * strength);
+          this.offsetX += this.x * STEP;
+          this.offsetY += this.y * STEP;
+          this.offsetZ += this.z * STEP;
+        }
+      }
+
+      function makeFlake(random) {
+        // Diameters favour smaller aggregates. Compactness couples mass, silhouette and drag.
+        const mm = MAX_MM - (MAX_MM - MIN_MM) * Math.sqrt(random());
+        const diameter = mm * 0.001;
+        const natural = random() ** 2;
+        const compact = COMPACTNESS ?? natural;
+        const mass = (0.14 + compact) * 1e-6 * (mm / 5) ** 2.1;
+        const areaRatio = Math.min(0.95, (0.48 + 0.38 * compact) * (mm / 5) ** -0.2);
+        // Heymsfield-Westbrook drag law, with an estimated aggregate mass and area.
+        const area = Math.PI * diameter * diameter / 4 * Math.sqrt(areaRatio);
+        const drag = 0.35 * AIR_DENSITY * area / (2 * mass);
+        const viscous = 8 * Math.sqrt(VISCOSITY / (AIR_DENSITY * diameter));
+        const root = Math.sqrt(viscous ** 2 + 4 * Math.sqrt(GRAVITY / drag));
+        const terminal = ((root - viscous) / 2) ** 2;
+        const phase = random() * PI2;
+        const frequency = (0.004 + 0.005 * random()) * terminal / diameter;
+        const flutter = 0.63 - 0.46 * compact;
+        const tiltX = flutter * Math.sin(phase);
+        const tiltZ = flutter * Math.cos(phase * 0.83);
+        const ny = 1 / Math.sqrt(1 + tiltX * tiltX + tiltZ * tiltZ);
+        return {
+          radius: diameter / 2, compact, drag, viscous, terminal,
+          stiffness: 15 + 8 * compact, flutter,
+          phase, omega: PI2 * frequency * (random() < 0.5 ? -1 : 1),
+          tiltX, tiltZ, spinX: 0, spinZ: 0,
+          nx: tiltX * ny, ny, nz: tiltZ * ny,
+        };
+      }
+
+      class SnowVolume {
+        time = 0;
+        remainder = 0;
+        halfHeight = VIEW_HEIGHT * Y_N_SCREEN / 2;
+
+        constructor(width, height) {
+          const seeded = Number.isInteger(seed);
+          const random = seeded ? randomStream(seed) : Math.random;
+          this.random = random;
+          this.wind = new WindField(seeded ? randomStream(seed ^ 0x9e3779b9) : Math.random);
+          this.halfWidth = VIEW_HEIGHT * X_N_SCREEN / 2 * (width && height ? width / height : 1);
+          this.flakes = Array.from({ length: COUNT }, () => {
+            const p = makeFlake(random);
+            // The cross-section of the camera frustum grows as z².
+            p.z = Math.cbrt(NEAR ** 3 + random() * (FAR ** 3 - NEAR ** 3));
+            p.x = (2 * random() - 1) * this.halfWidth * p.z;
+            p.y = (2 * random() - 1) * this.halfHeight * p.z;
+            p.vx = this.wind.x;
+            p.vy = this.wind.y + p.terminal;
+            p.vz = this.wind.z;
+            return p;
+          });
+        }
+
+        resize(width, height) {
+          const next = VIEW_HEIGHT * X_N_SCREEN / 2 * width / height;
+          const scale = next / this.halfWidth;
+          for (const p of this.flakes) p.x *= scale;
+          this.halfWidth = next;
+        }
+
+        reenter(p) {
+          // Weight each incoming face by the volume swept through it per second.
+          const { halfWidth: a, halfHeight: b, random } = this;
+          const span = FAR * FAR - NEAR * NEAR;
+          const left = Math.max(0, p.vx + a * p.vz) * b * span;
+          const right = Math.max(0, -p.vx + a * p.vz) * b * span;
+          const top = Math.max(0, p.vy + b * p.vz) * a * span;
+          const bottom = Math.max(0, -p.vy + b * p.vz) * a * span;
+          const depth = p.vz > 0 ? NEAR : FAR;
+          const end = Math.abs(p.vz) * 4 * a * b * depth * depth;
+          const face = random() * (left + right + top + bottom + end);
+          const lateral = left + right;
+          if (face < lateral + top + bottom) {
+            // A strip on a sloping face grows linearly with depth.
+            p.z = Math.sqrt(NEAR * NEAR + random() * span);
+            const tangent = 2 * random() - 1;
+            if (face < lateral) {
+              p.x = (face < left ? -a : a) * p.z;
+              p.y = tangent * b * p.z;
+            } else {
+              p.x = tangent * a * p.z;
+              p.y = (face < lateral + top ? -b : b) * p.z;
+            }
+          } else {
+            p.z = depth;
+            p.x = (2 * random() - 1) * a * p.z;
+            p.y = (2 * random() - 1) * b * p.z;
+          }
+          // Entry times are spread over the step, even in a fast, steady wind.
+          const age = random() * STEP;
+          p.x += age * p.vx;
+          p.y += age * p.vy;
+          p.z += age * p.vz;
+        }
+
+        step() {
+          this.time += STEP;
+          const t = this.time;
+          const wind = this.wind;
+          wind.step();
+          for (const p of this.flakes) {
+            // Each wave pushes perpendicular to its wave vector, so it cannot compress the air.
+            const x = p.x - wind.offsetX, y = p.y - wind.offsetY, z = p.z - wind.offsetZ;
+            const eddyX = Math.sin(2.5 * y + 1.6 * z - 0.55 * t);
+            const eddyY = Math.sin(3.35 * x - 1.5 * z + 0.65 * t);
+            const eddyZ = Math.sin(3.6 * x + 2.4 * y - 0.77 * t);
+            const fine = Math.sin(9 * x + 12 * y - 6 * z + 1.6 * t);
+            const rx = p.vx - wind.x - TURBULENCE * (0.045 * eddyX + 0.012 * fine);
+            const ry = p.vy - wind.y - TURBULENCE * (0.034 * eddyY - 0.0045 * fine);
+            const rz = p.vz - wind.z - TURBULENCE * (0.034 * eddyZ + 0.009 * fine);
+
+            // Damped flutter tilts the same surface used for drag and projection.
+            p.phase += p.omega * STEP * (1 + 0.12 * TURBULENCE * fine);
+            const targetX = p.flutter * Math.sin(p.phase) - 0.5 * rx;
+            const targetZ = p.flutter * Math.cos(p.phase * 0.83) - 0.5 * rz;
+            const k = p.stiffness;
+            p.spinX += k * STEP * (k * (targetX - p.tiltX) - 1.5 * p.spinX);
+            p.spinZ += k * STEP * (k * (targetZ - p.tiltZ) - 1.5 * p.spinZ);
+            p.tiltX += p.spinX * STEP;
+            p.tiltZ += p.spinZ * STEP;
+            p.ny = 1 / Math.sqrt(1 + p.tiltX ** 2 + p.tiltZ ** 2);
+            p.nx = p.tiltX * p.ny;
+            p.nz = p.tiltZ * p.ny;
+
+            // Semi-implicit drag is stronger along the normal of a flat flake.
+            const speed = Math.sqrt(rx * rx + ry * ry + rz * rz);
+            const drag = p.drag * STEP * (Math.sqrt(speed) + p.viscous) ** 2;
+            const share = 0.31 - 0.25 * p.compact;
+            const normal = share * (rx * p.nx + ry * p.ny + rz * p.nz);
+            const damping = 1 / (1 + drag);
+            p.vx -= damping * drag * ((1 - share) * rx + normal * p.nx);
+            p.vy += damping * (GRAVITY * STEP - drag * ((1 - share) * ry + normal * p.ny));
+            p.vz -= damping * drag * ((1 - share) * rz + normal * p.nz);
+            p.x += p.vx * STEP;
+            p.y += p.vy * STEP;
+            p.z += p.vz * STEP;
+            if (p.z < NEAR || p.z > FAR || Math.abs(p.x) > this.halfWidth * p.z ||
+                Math.abs(p.y) > this.halfHeight * p.z) this.reenter(p);
+          }
+        }
+
+        draw(dt, width, height, renderer) {
+          // Fixed physics steps, with sub-frame projection for high-refresh displays.
+          this.remainder += dt;
+          while (this.remainder >= 1 - 1e-9) {
+            this.step();
+            this.remainder--;
+          }
+          const t = Math.max(0, this.remainder) * STEP;
+          const focalLength = height / VIEW_HEIGHT;
+          const padScale = Math.sqrt(2 * (1 + Math.max(this.halfWidth, this.halfHeight) ** 2));
+          for (const p of this.flakes) {
+            const z = p.z + p.vz * t;
+            const scale = focalLength / z;
+            const x = (p.x + p.vx * t) * scale;
+            const y = (p.y + p.vy * t) * scale;
+            const radius = p.radius * scale * SIZE;
+            // Thin-lens circle of confusion and the projected path during exposure.
+            const blur = APERTURE_RADIUS * Math.abs(scale - focalLength / FOCUS_DISTANCE);
+            const dx = EXPOSURE * (p.vx * scale - x * p.vz / z);
+            const dy = EXPOSURE * (p.vy * scale - y * p.vz / z);
+            const pad = padScale * radius + 1.5 * blur + 1;
+            if (Math.abs(x) > width / 2 + pad + Math.abs(dx) / 2 ||
+                Math.abs(y) > height / 2 + pad + Math.abs(dy) / 2) continue;
+            const fade = Math.max(0, Math.min(1, (z - NEAR) / 0.3, (FAR - z) / 0.2));
+            const alpha = fade / (1 + 0.012 * z * z);
+            renderer.draw(width / 2 + x, height / 2 + y, radius, alpha,
+              dx, dy, blur, p.phase + p.omega * t, p);
+          }
+        }
+      }
+
+      function createCanvasRenderer(canvas) {
+        const ctx = canvas.getContext("2d");
+        return {
+          beginFrame() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = "#fff";
+          },
+          draw(x, y, radius, alpha) {
+            ctx.globalAlpha = alpha;
+            ctx.beginPath();
+            ctx.arc(x, y, radius, 0, PI2);
+            ctx.fill();
+          },
+        };
+      }
+
+      function attachCircleShaders(gl, attach) {
+        attach(gl.VERTEX_SHADER, `#version 300 es
+          layout(location = 0) in vec4 flake;
+          uniform vec2 size;
+          uniform bool focus;
+          out vec2 local;
+          flat out vec2 radiusAlpha;
+          flat out float kernel[5];
+
+          void main() {
+            float radius = flake.z;
+            float sigma = 0.0;
+            if (focus && radius > 3.0) {
+              float k = 3.0 / radius;
+              sigma = 1.2 * (1.0 - k * k * k);
+            }
+
+            // Symmetric Gaussian weights out to three standard deviations.
+            kernel[0] = 1.0;
+            float sum = 1.0;
+            for (int i = 1; i <= 4; i++) {
+              float w = sigma > 0.0 ? exp(-0.5 * float(i * i) / (sigma * sigma)) : 0.0;
+              kernel[i] = w;
+              sum += 2.0 * w;
+            }
+            for (int i = 0; i <= 4; i++) kernel[i] /= sum;
+
+            vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0;
+            local = corner * (radius + 0.75 + ceil(3.0 * sigma));
+            radiusAlpha = flake.zw;
+            vec2 clip = (flake.xy + local) / size * 2.0 - 1.0;
+            gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+          }
+        `);
+        attach(gl.FRAGMENT_SHADER, `#version 300 es
+          precision highp float;
+          in vec2 local;
+          flat in vec2 radiusAlpha;
+          flat in float kernel[5];
+          out vec4 color;
+
+          float coverage(vec2 point) {
+            return clamp(radiusAlpha.x + 0.5 - length(point), 0.0, 1.0);
+          }
+
+          void main() {
+            float mask = coverage(local);
+            if (kernel[1] > 0.000001) {
+              mask = 0.0;
+              for (int y = -4; y <= 4; y++) {
+                for (int x = -4; x <= 4; x++) {
+                  mask += kernel[abs(x)] * kernel[abs(y)] * coverage(local + vec2(x, y));
+                }
+              }
+            }
+            color = vec4(mask * radiusAlpha.y);
+          }
+        `);
+      }
+
+      function attachCameraShaders(gl, attach) {
+        attach(gl.VERTEX_SHADER, `#version 300 es
+          layout(location = 0) in vec4 flake;
+          layout(location = 1) in vec4 optics;
+          layout(location = 2) in vec4 shape;
+          uniform float viewHeight;
+          uniform vec2 size;
+          uniform bool focus;
+          out vec2 local;
+          flat out vec2 motion;
+          flat out vec3 surface;
+
+          void main() {
+            vec2 trail = focus ? optics.xy : vec2(0.0);
+            float blur = focus ? optics.z : 0.0;
+            // Project the tilted ellipsoid, including the off-axis view near the corners.
+            vec2 ray = (flake.xy - size * 0.5) * (viewHeight / size.y);
+            vec2 normal = shape.xy - ray * shape.z;
+            float thickness = mix(0.42, 0.86, shape.w);
+            float flatness = 1.0 - thickness * thickness;
+            float r2 = flake.z * flake.z;
+            vec2 variance = r2 * (1.0 + ray * ray - flatness * normal * normal);
+            float shear = r2 * (ray.x * ray.y - flatness * normal.x * normal.y);
+            float area = sqrt(max(0.0, variance.x * variance.y - shear * shear));
+
+            // Defocus redistributes light over a larger footprint.
+            variance += blur * blur + 0.12;
+            vec2 spread = sqrt(variance);
+            float blurredArea = sqrt(variance.x * variance.y - shear * shear);
+            mat2 transform = mat2(1.0, -shear / blurredArea, 0.0, spread.x * spread.y / blurredArea);
+            motion = transform * (trail / spread);
+            float edge = min(1.0, (1.1 + 1.5 * min(flake.z, blur)) / min(spread.x, spread.y));
+            float rim = (0.13 + 0.05 * sin(optics.w)) * (1.0 - edge);
+            surface = vec3(flake.w * sqrt(area / blurredArea), edge, rim);
+
+            vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2.0 - 1.0;
+            vec2 offset = corner * (spread * sqrt(1.0 + edge + rim) + abs(trail) * 0.5);
+            local = transform * (offset / spread);
+            vec2 clip = (flake.xy + offset) / size * 2.0 - 1.0;
+            gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+          }
+        `);
+        attach(gl.FRAGMENT_SHADER, `#version 300 es
+          precision highp float;
+          in vec2 local;
+          flat in vec2 motion;
+          flat in vec3 surface;
+          out vec4 color;
+
+          // Integral of a parabolic cap across the exposure interval.
+          float integral(float height, vec2 interval) {
+            float chord = sqrt(max(0.0, height));
+            vec2 t = clamp(interval, -chord, chord);
+            vec2 area = t * (height - t * t / 3.0);
+            return area.y - area.x;
+          }
+
+          void main() {
+            float trail = length(motion);
+            vec2 n = local / max(length(local), 0.001);
+            float rim = 1.0 + surface.z * n.x * (n.x * n.x - 3.0 * n.y * n.y);
+            float edge = surface.y;
+            float mask;
+            if (trail < 0.05) {
+              mask = 0.5 + (rim - dot(local, local)) / (2.0 * edge);
+            } else {
+              // Integrate the same soft edge along the whole trail, even for long exposures.
+              vec2 direction = motion / trail;
+              float x = dot(local, direction);
+              float y = dot(local, vec2(-direction.y, direction.x));
+              vec2 interval = x + vec2(-0.5, 0.5) * trail;
+              float outer = integral(rim + edge - y * y, interval);
+              float inner = integral(rim - edge - y * y, interval);
+              mask = (outer - inner) / (2.0 * edge * trail);
+            }
+            // Lift subpixel coverage for the display while keeping the depth fade linear.
+            color = vec4(surface.x * sqrt(clamp(mask, 0.0, 1.0)));
+          }
+        `);
+      }
+
+      function createWebGLRenderer(canvas) {
+        const gl = canvas.getContext("webgl2", {
+          alpha: true, premultipliedAlpha: true, depth: false, antialias: false,
+        });
+        if (!gl) throw new Error("WebGL 2 unavailable");
+
+        const program = gl.createProgram();
+        function attach(type, source) {
+          const shader = gl.createShader(type);
+          gl.shaderSource(shader, source);
+          gl.compileShader(shader);
+          if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            throw new Error(gl.getShaderInfoLog(shader));
+          }
+          gl.attachShader(program, shader);
+          gl.deleteShader(shader);
+        }
+
+        if (PERSPECTIVE) attachCameraShaders(gl, attach);
+        else attachCircleShaders(gl, attach);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+          throw new Error(gl.getProgramInfoLog(program));
+        }
+        gl.useProgram(program);
+        gl.uniform1i(gl.getUniformLocation(program, "focus"), numberParam("focus") !== 0);
+        if (PERSPECTIVE) gl.uniform1f(gl.getUniformLocation(program, "viewHeight"), VIEW_HEIGHT);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.disable(gl.DITHER);
+
+        const size = gl.getUniformLocation(program, "size");
+        function resize() {
+          gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+          gl.uniform2f(size, canvas.width, canvas.height);
+        }
+        resize();
+
+        // One instance per visible flake, sharing the same four vertices.
+        const stride = PERSPECTIVE ? 12 : 4;
+        const instances = new Float32Array(COUNT * stride);
+        const buffer = gl.createBuffer();
+        if (!buffer) throw new Error("Cannot allocate the snowflake buffer");
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, instances.byteLength, gl.DYNAMIC_DRAW);
+        const bytes = instances.BYTES_PER_ELEMENT;
+        for (let i = 0; i < stride / 4; i++) {
+          gl.enableVertexAttribArray(i);
+          gl.vertexAttribPointer(i, 4, gl.FLOAT, false, stride * bytes, i * 4 * bytes);
+          gl.vertexAttribDivisor(i, 1);
+        }
+        let offset = 0;
+        return {
+          resize,
+          beginFrame() {
+            offset = 0;
+            gl.clear(gl.COLOR_BUFFER_BIT);
+          },
+          draw(x, y, radius, alpha, dx, dy, blur, phase, p) {
+            instances[offset++] = x;
+            instances[offset++] = y;
+            instances[offset++] = radius;
+            instances[offset++] = alpha;
+            if (PERSPECTIVE) {
+              instances[offset++] = dx;
+              instances[offset++] = dy;
+              instances[offset++] = blur;
+              instances[offset++] = phase;
+              instances[offset++] = p.nx;
+              instances[offset++] = p.ny;
+              instances[offset++] = p.nz;
+              instances[offset++] = p.compact;
+            }
+          },
+          endFrame() {
+            if (!offset) return;
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, instances, 0, offset);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, offset / stride);
+          },
+        };
+      }
+
+      document.addEventListener("DOMContentLoaded", () => {
+        let canvas = document.createElement("canvas");
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        document.body.append(canvas);
+
+        let renderer;
+        if (params.get("mode") !== "canvas") {
+          // A canvas that has acquired WebGL cannot switch to a 2D context.
+          const fallback = () => {
+            const replacement = canvas.cloneNode();
+            canvas.replaceWith(replacement);
+            canvas = replacement;
+            renderer = createCanvasRenderer(canvas);
+          };
+          try {
+            renderer = createWebGLRenderer(canvas);
+            canvas.addEventListener("webglcontextlost", fallback, { once: true });
+          } catch (error) {
+            console.warn("Falling back to Canvas 2D", error);
+            fallback();
+          }
+        } else {
+          renderer = createCanvasRenderer(canvas);
+        }
+
+        const volume = PERSPECTIVE ? new SnowVolume(canvas.width, canvas.height) : null;
+        const wind = volume ? null : new WindService();
+        const snowflakes = volume ? null : Array.from(
+          { length: COUNT },
+          () => new Snowflake(canvas)
+        );
+
+        function drawFlat(dt, startTick, endTick) {
+          const canvasWidth = canvas.width;
+          const canvasHeight = canvas.height;
+          const span = canvasWidth * X_N_SCREEN;
+          const minX = spawnLeft(canvasWidth);
+          const maxX = minX + span;
+
+          const windDisplacement = wind.getDisplacement(startTick, endTick);
+          for (const snowflake of snowflakes) {
+            snowflake.update(dt, windDisplacement);
+            if ((snowflake.x < minX || snowflake.x >= maxX) && span > 0) {
+              snowflake.x -= Math.floor((snowflake.x - minX) / span) * span;
+            }
+            const { x, y, radius } = snowflake;
+
+            if (y - radius > canvasHeight || radius < 0 || radius >= MAX_RADIUS) {
+              snowflake.reset(canvasWidth);
+            } else if (
+              x + radius >= -1 &&
+              x - radius <= canvasWidth + 1 &&
+              y + radius >= -1
+            ) {
+              const r2 = radius * radius;
+              renderer.draw(x, y, radius, Math.min(1, ALPHA_FACTOR / (r2 * r2)));
+            }
+          }
+        }
+
+        let lastTime;
+
+        const animateSnowfall = (timestamp) => {
+          if (
+            lastTime === undefined ||
+            timestamp - lastTime > PAUSE_THRESHOLD_MS
+          ) {
+            lastTime = timestamp;
+          }
+          const startTick = lastTime * TICKS_PER_MS;
+          const endTick = timestamp * TICKS_PER_MS;
+          const dt = endTick - startTick;
+          lastTime = timestamp;
+
+          renderer.beginFrame();
+          if (volume) volume.draw(dt, canvas.width, canvas.height, renderer);
+          else drawFlat(dt, startTick, endTick);
+          renderer.endFrame?.();
+          requestAnimationFrame(animateSnowfall);
+        };
+
+        requestAnimationFrame(animateSnowfall);
+
+        window.addEventListener("resize", () => {
+          if (!window.innerWidth || !window.innerHeight) return;
+          const { width, height } = canvas;
+          canvas.width = window.innerWidth;
+          canvas.height = window.innerHeight;
+          renderer.resize?.();
+          if (volume) {
+            volume.resize(canvas.width, canvas.height);
+            return;
+          }
+          const scaleX = width ? canvas.width / width : 0;
+          const scaleY = height ? canvas.height / height : 0;
+          for (const flake of snowflakes) {
+            flake.x = width ? flake.x * scaleX : randomSpawnX(canvas.width);
+            flake.y = height ? flake.y * scaleY : Math.random() * canvas.height;
+          }
+        });
+      });
+    </script>
+  </body>
+</html>
